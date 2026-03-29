@@ -3,6 +3,7 @@ package rowserr
 import (
 	"go/ast"
 	"go/types"
+	"slices"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/buildssa"
@@ -35,21 +36,22 @@ type runner struct {
 	sqlPkgs       []string
 }
 
-func NewRun(pkgs ...string) func(pass *analysis.Pass) (interface{}, error) {
-	return func(pass *analysis.Pass) (interface{}, error) {
-		sqlPkgs := append(pkgs, "database/sql")
+func NewRun(pkgs ...string) func(pass *analysis.Pass) (any, error) {
+	return func(pass *analysis.Pass) (any, error) {
+		sqlPkgs := slices.Concat(pkgs, []string{"database/sql"})
 		for _, pkg := range sqlPkgs {
 			r := new(runner)
 			r.sqlPkgs = sqlPkgs
 			r.run(pass, pkg)
 		}
+
 		return nil, nil
 	}
 }
 
 // run executes an analysis for the pass. The receiver is passed
 // by value because this func is called in parallel for different passes.
-func (r runner) run(pass *analysis.Pass, pkgPath string) {
+func (r *runner) run(pass *analysis.Pass, pkgPath string) {
 	r.pass = pass
 	pssa := pass.ResultOf[buildssa.Analyzer].(*buildssa.SSA)
 	funcs := pssa.SrcFuncs
@@ -65,6 +67,7 @@ func (r runner) run(pass *analysis.Pass, pkgPath string) {
 		// skip checking
 		return
 	}
+
 	r.rowsObj = rowsType.Object()
 	if r.rowsObj == nil {
 		// skip checking
@@ -88,8 +91,8 @@ func (r runner) run(pass *analysis.Pass, pkgPath string) {
 		// skip if the function is just referenced
 		var isRefFunc bool
 
-		for i := 0; i < f.Signature.Results().Len(); i++ {
-			if types.Identical(f.Signature.Results().At(i).Type(), r.rowsTyp) {
+		for v := range f.Signature.Results().Variables() {
+			if types.Identical(v.Type(), r.rowsTyp) {
 				isRefFunc = true
 			}
 		}
@@ -114,38 +117,59 @@ func (r *runner) errCallMissing(b *ssa.BasicBlock, i int) (ret bool) {
 		return false
 	}
 
+	if call.Referrers() == nil {
+		return false
+	}
+
 	for _, cRef := range *call.Referrers() {
 		val, ok := r.getRowsVal(cRef)
 		if !ok {
 			continue
 		}
-		if len(*val.Referrers()) == 0 {
+
+		if val.Referrers() == nil {
+			return false
+		}
+
+		resRefs := *val.Referrers()
+
+		if len(resRefs) == 0 {
 			continue
 		}
-		resRefs := *val.Referrers()
+
 		var errCalled func(resRef ssa.Instruction) bool
+
 		errCalled = func(resRef ssa.Instruction) bool {
 			switch resRef := resRef.(type) {
 			case *ssa.Phi:
-				for _, rf := range *resRef.Referrers() {
-					if errCalled(rf) {
-						return true
-					}
+				if resRef.Referrers() == nil {
+					return false
+				}
+
+				if slices.ContainsFunc(*resRef.Referrers(), errCalled) {
+					return true
 				}
 			case *ssa.Store: // Call in Closure function
+				if resRef.Addr.Referrers() == nil {
+					return false
+				}
+
 				for _, aref := range *resRef.Addr.Referrers() {
 					switch c := aref.(type) {
 					case *ssa.MakeClosure:
 						f := c.Fn.(*ssa.Function)
+
 						called := r.isClosureCalled(c)
 						if r.calledInFunc(f, called) {
 							return true
 						}
 					case *ssa.UnOp:
-						for _, rf := range *c.Referrers() {
-							if errCalled(rf) {
-								return true
-							}
+						if c.Referrers() == nil {
+							continue
+						}
+
+						if slices.ContainsFunc(*c.Referrers(), errCalled) {
+							return true
 						}
 					}
 				}
@@ -153,6 +177,7 @@ func (r *runner) errCallMissing(b *ssa.BasicBlock, i int) (ret bool) {
 				if r.isErrCall(resRef) {
 					return true
 				}
+
 				if f, ok := resRef.Call.Value.(*ssa.Function); ok {
 					for _, b := range f.Blocks {
 						for i := range b.Instrs {
@@ -163,16 +188,22 @@ func (r *runner) errCallMissing(b *ssa.BasicBlock, i int) (ret bool) {
 					}
 				}
 			case *ssa.FieldAddr:
+				if resRef.Referrers() == nil {
+					return false
+				}
+
 				for _, bRef := range *resRef.Referrers() {
 					bOp, ok := r.getBodyOp(bRef)
 					if !ok {
 						continue
 					}
 
-					for _, ccall := range *bOp.Referrers() {
-						if r.isErrCall(ccall) {
-							return true
-						}
+					if bOp.Referrers() == nil {
+						continue
+					}
+
+					if slices.ContainsFunc(*bOp.Referrers(), r.isErrCall) {
+						return true
 					}
 				}
 			}
@@ -180,10 +211,8 @@ func (r *runner) errCallMissing(b *ssa.BasicBlock, i int) (ret bool) {
 			return false
 		}
 
-		for _, resRef := range resRefs {
-			if errCalled(resRef) {
-				return false
-			}
+		if slices.ContainsFunc(resRefs, errCalled) {
+			return false
 		}
 	}
 
@@ -198,11 +227,12 @@ func (r *runner) getCallReturnsRow(instr ssa.Instruction) (*ssa.Call, bool) {
 
 	res := call.Call.Signature().Results()
 
-	for i := 0; i < res.Len(); i++ {
-		typeToCheck := res.At(i).Type()
+	for v := range res.Variables() {
+		typeToCheck := v.Type()
 		if types.Identical(typeToCheck, r.rowsTyp) {
 			return call, true
 		}
+
 		if r.rowsInterface != nil && types.Implements(typeToCheck, r.rowsInterface) {
 			return call, true
 		}
@@ -217,6 +247,7 @@ func (r *runner) getRowsVal(instr ssa.Instruction) (ssa.Value, bool) {
 		if len(instr.Call.Args) == 1 && types.Identical(instr.Call.Args[0].Type(), r.rowsTyp) {
 			return instr.Call.Args[0], true
 		}
+
 		if len(instr.Call.Args) == 1 && r.rowsInterface != nil && types.Implements(instr.Call.Args[0].Type(), r.rowsInterface) {
 			return instr.Call.Args[0], true
 		}
@@ -224,6 +255,7 @@ func (r *runner) getRowsVal(instr ssa.Instruction) (ssa.Value, bool) {
 		if types.Identical(instr.Type(), r.rowsTyp) {
 			return instr, true
 		}
+
 		if r.rowsInterface != nil && types.Implements(instr.Type(), r.rowsInterface) {
 			return instr, true
 		}
@@ -251,6 +283,7 @@ func (r *runner) isErrCall(ccall ssa.Instruction) bool {
 		if ccall.Call.Value != nil && ccall.Call.Value.Name() == errMethod {
 			return true
 		}
+
 		if ccall.Call.Method != nil && ccall.Call.Method.Name() == errMethod {
 			return true
 		}
@@ -258,6 +291,7 @@ func (r *runner) isErrCall(ccall ssa.Instruction) bool {
 		if ccall.Call.Value != nil && ccall.Call.Value.Name() == errMethod {
 			return true
 		}
+
 		if ccall.Call.Method != nil && ccall.Call.Method.Name() == errMethod {
 			return true
 		}
@@ -267,6 +301,10 @@ func (r *runner) isErrCall(ccall ssa.Instruction) bool {
 }
 
 func (r *runner) isClosureCalled(c *ssa.MakeClosure) bool {
+	if c.Referrers() == nil {
+		return false
+	}
+
 	for _, ref := range *c.Referrers() {
 		switch ref.(type) {
 		case *ssa.Call, *ssa.Defer:
@@ -282,7 +320,12 @@ func (r *runner) calledInFunc(f *ssa.Function, called bool) bool {
 		for i, instr := range b.Instrs {
 			switch instr := instr.(type) {
 			case *ssa.UnOp:
+				if instr.Referrers() == nil {
+					continue
+				}
+
 				for _, ref := range *instr.Referrers() {
+					//nolint:nestif // need to be reviewed.
 					if v, ok := ref.(ssa.Value); ok {
 						if vCall, ok := v.(*ssa.Call); ok {
 							if vCall.Call.Value != nil && vCall.Call.Value.Name() == errMethod {
@@ -300,5 +343,6 @@ func (r *runner) calledInFunc(f *ssa.Function, called bool) bool {
 			}
 		}
 	}
+
 	return false
 }
